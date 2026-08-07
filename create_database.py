@@ -1,6 +1,7 @@
 import torch
 from transformers import AutoModel, AutoTokenizer, AutoModelForMaskedLM, T5Tokenizer, BertConfig
 import numpy as np
+import math
 import time
 import sys
 from sklearn.metrics.pairwise import cosine_similarity
@@ -16,11 +17,69 @@ from usearch.index import Index
 # Note: removed Pool/Manager imports to disable multiprocessing pools
 
 import shutil
+from functools import lru_cache
+
+from transformers.modeling_utils import PreTrainedModel
+
+
+if not hasattr(PreTrainedModel, "all_tied_weights_keys"):
+    PreTrainedModel.all_tied_weights_keys = {}
 
 
 d = 512
 
 __version__ = "2.3.0"
+
+
+def _normalize_rows(array):
+    array = np.asarray(array, dtype=np.float32)
+    if array.size == 0:
+        return array
+    norms = np.linalg.norm(array, axis=1, keepdims=True)
+    norms = np.maximum(norms, 1e-10)
+    return array / norms
+
+
+def _safe_scaled_dot_product_attention(query, key, value, attn_mask=None, dropout_p=0.0, is_causal=False, scale=None):
+    del dropout_p
+    if scale is None:
+        scale = 1.0 / math.sqrt(query.size(-1))
+
+    scores = torch.matmul(query, key.transpose(-2, -1)) * scale
+    if attn_mask is not None:
+        if attn_mask.dtype == torch.bool:
+            scores = scores.masked_fill(~attn_mask, torch.finfo(scores.dtype).min)
+        else:
+            scores = scores + attn_mask
+
+    if is_causal:
+        causal_mask = torch.triu(torch.ones(scores.shape[-2:], device=scores.device, dtype=torch.bool), diagonal=1)
+        scores = scores.masked_fill(causal_mask, torch.finfo(scores.dtype).min)
+
+    attention = torch.softmax(scores, dim=-1)
+    return torch.matmul(attention, value)
+
+
+@lru_cache(maxsize=None)
+def _load_model_and_tokenizer(device_key):
+    device = torch.device(device_key)
+    load_dtype = torch.bfloat16 if device.type == 'cuda' else torch.float32
+    if device.type == 'cpu':
+        torch.nn.functional.scaled_dot_product_attention = _safe_scaled_dot_product_attention
+
+    model = AutoModel.from_pretrained(
+        'tattabio/gLM2_650M_embed',
+        revision="1b5c96057abf48f85e460a5f9a69deadc820f51c",
+        dtype=load_dtype,
+        trust_remote_code=True,
+    ).to(device)
+    tokenizer = AutoTokenizer.from_pretrained(
+        'tattabio/gLM2_650M_embed',
+        revision="1b5c96057abf48f85e460a5f9a69deadc820f51c",
+        trust_remote_code=True,
+    )
+
+    return model, tokenizer
 
 def initialize_model_and_tokenizer(device_id):
     """
@@ -36,12 +95,8 @@ def initialize_model_and_tokenizer(device_id):
             - model (torch.nn.Module): The pre-trained model loaded on the specified device.
             - tokenizer (transformers.PreTrainedTokenizer): The tokenizer associated with the model.
     """
-    device = torch.device(f'cuda:{device_id}' if (torch.cuda.is_available() and device_id != 'cpu') else 'cpu')
-    
-    model = AutoModel.from_pretrained('tattabio/gLM2_650M_embed', revision="1b5c96057abf48f85e460a5f9a69deadc820f51c", torch_dtype=torch.bfloat16, trust_remote_code=True).to(device)
-    tokenizer = AutoTokenizer.from_pretrained('tattabio/gLM2_650M_embed', revision="1b5c96057abf48f85e460a5f9a69deadc820f51c", trust_remote_code=True)
-    
-    return model, tokenizer
+    device_key = f'cuda:{device_id}' if (torch.cuda.is_available() and device_id != 'cpu') else 'cpu'
+    return _load_model_and_tokenizer(device_key)
 
 def embed_glm2_parallel(sequences_device_id):
     """
@@ -88,14 +143,14 @@ def embed_glm2_parallel(sequences_device_id):
 
         if (seq_start / batch_size) % 20 == 0:
             embeddings = embeddings.float().cpu().detach().numpy()
-            faiss.normalize_L2(embeddings)
+            embeddings = _normalize_rows(embeddings)
             embeddings_array = np.concatenate((embeddings_array, embeddings), axis=0)
             
             embeddings = torch.empty(0, d, device=device)
 
     embedding_time_end = time.time()
     embeddings = embeddings.float().cpu().detach().numpy()
-    faiss.normalize_L2(embeddings)
+    embeddings = _normalize_rows(embeddings)
     embeddings_array = np.concatenate((embeddings_array, embeddings), axis=0)
 
     return embeddings_array
