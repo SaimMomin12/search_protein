@@ -25,10 +25,9 @@ from transformers.modeling_utils import PreTrainedModel
 if not hasattr(PreTrainedModel, "all_tied_weights_keys"):
     PreTrainedModel.all_tied_weights_keys = {}
 
-
 d = 512
 
-__version__ = "2.3.0"
+__version__ = "2.3.1"
 
 
 def _normalize_rows(array):
@@ -95,8 +94,13 @@ def initialize_model_and_tokenizer(device_id):
             - model (torch.nn.Module): The pre-trained model loaded on the specified device.
             - tokenizer (transformers.PreTrainedTokenizer): The tokenizer associated with the model.
     """
-    device_key = f'cuda:{device_id}' if (torch.cuda.is_available() and device_id != 'cpu') else 'cpu'
-    return _load_model_and_tokenizer(device_key)
+    device = torch.device(f'cuda:{device_id}' if (torch.cuda.is_available() and device_id != 'cpu') else 'cpu')
+    
+    model = AutoModel.from_pretrained('tattabio/gLM2_650M_embed', dtype=torch.bfloat16, trust_remote_code=True).to(device)
+    
+    tokenizer = AutoTokenizer.from_pretrained('tattabio/gLM2_650M_embed',  trust_remote_code=True)
+    
+    return model, tokenizer
 
 def embed_glm2_parallel(sequences_device_id):
     """
