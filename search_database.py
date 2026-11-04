@@ -706,6 +706,10 @@ def obtain_all_proteins(centroids, database_all_proteins, path_to_centroid_to_pr
     sorted_centroids = sorted([i.split()[0] for i in centroids])
     sorted_centroids_bytes = [name.encode('utf-8') for name in sorted_centroids]
     print(f"Sorted {len(sorted_centroids)} centroids. Splitting index file for {num_threads} workers...")
+    if len(sorted_centroids) == 0:
+        open(output_file, "w").close()
+        print(f"No centroids to fetch, wrote empty {output_file}.")
+        return
 
     # 2. Calculate Byte Ranges
     file_size = os.path.getsize(protein_index_file)
@@ -742,6 +746,8 @@ def obtain_all_proteins(centroids, database_all_proteins, path_to_centroid_to_pr
     # 5. Concatenate Temp Files (Binary Concatenation preserves Zstd frames)
     with open(output_file, "wb") as out_f:
         for temp_path in temp_files:
+            if not os.path.exists(temp_path): # worker returned early (no centroid in its chunk)
+                continue
             with open(temp_path, "rb") as in_f:
                 # shutil.copyfileobj is efficient
                 import shutil
@@ -1265,6 +1271,12 @@ if __name__ == "__main__":
         filtered_fasta_output = os.path.join(intermediate_folder, "all_proteins_filtered.fasta")
         filtered_query_results = _load_filtered_results_from_tsv(sorted_named_results_tsv, matched_centroids)
         centroids_fitered = list(set([x[1] for x in filtered_query_results]))
+        if len(centroids_fitered) == 0:
+            print("No centroid passed the MMseqs2 alignment filter, skipping protein extraction and MMseqs2 alignment")
+            print(f"Time for querying {db_name} database: {t2 - t1:.2f} seconds")
+            print(f"Time for centroid alignment: {t_align_end - t_align_start:.2f} seconds")
+            print(f"Total time: {time.time() - t1:.2f} seconds")
+            sys.exit(0)
         obtain_all_proteins(centroids_fitered, database+"/all_prots", path_to_centroid_to_prots, args.index_threads, filtered_fasta_output, tmp_folder=intermediate_folder)
         fasta_output = filtered_fasta_output
 
