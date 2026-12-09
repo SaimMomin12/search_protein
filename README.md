@@ -19,7 +19,7 @@ A fast protein sequence search tool using embedding-based similarity search. The
 
 ### Setup
 
-#### A) Conda 
+#### A) Conda
 Create a conda environment with all dependencies:
 
 ```bash
@@ -40,7 +40,7 @@ cd search_protein
 make
 ```
 
-#### B) Docker 
+#### B) Docker
 
 ```bash
 docker pull quay.io/bgruening/logan-protein
