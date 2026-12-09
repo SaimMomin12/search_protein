@@ -25,7 +25,7 @@ import bisect
 import multiprocessing
 from multiprocessing import Process
 
-__version__ = "3.2.2"
+__version__ = "3.2.3"
 
 WORKER_QUERY_EMBEDDINGS = None
 
