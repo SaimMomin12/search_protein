@@ -1,5 +1,6 @@
 #include <iostream>
 #include <string>
+#include <cstdint>
 
 #include <fstream>
 #include <zstd.h>
@@ -32,17 +33,17 @@ int main(int argc, char* argv[]) {
     try {
         std::string filename = std::string(argv[1])+"/centroid_"+std::to_string(centroid_hash)+"/"+std::to_string((simple_string_hash(centroid_id)/10000)%1000)+".fa.zst";
         std::string cmd = "zstdcat " + filename + " | grep --no-group-separator -A1 '^>" + centroid_id + "'";
-        
+
         FILE* pipe = popen(cmd.c_str(), "r");
         if (!pipe) {
             throw std::runtime_error("Failed to run command");
         }
-        
+
         char buffer[4096];
         while (fgets(buffer, sizeof(buffer), pipe) != nullptr) {
             std::cout << buffer;
         }
-        
+
         int ret_code = pclose(pipe);
         if (ret_code != 0) {
             throw std::runtime_error("Command failed in centroid_to_prot: trying to do " + cmd);

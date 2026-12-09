@@ -18,8 +18,14 @@ import shutil
 from sklearn.metrics.pairwise import cosine_distances
 from usearch.index import Index,search, MetricKind, BatchMatches
 import datetime
+import gzip
+import os
+import time
+import bisect
+import multiprocessing
+from multiprocessing import Process
 
-__version__ = "2.10.0"
+__version__ = "3.2.3"
 
 WORKER_QUERY_EMBEDDINGS = None
 
@@ -63,7 +69,7 @@ def _write_results_fasta_from_tsv(tsv_file, fasta_file):
             if not line or line.startswith("#"):
                 continue
             query_name, centroid_name, sequence, _distance = line.rstrip("\n").split("\t", 3)
-            out_f.write(f"{centroid_name}#{query_name}\n{sequence}\n")
+            out_f.write(f">{centroid_name}#{query_name}\n{sequence}\n")
 
 
 def _write_unique_centroids_from_tsv(tsv_file, fasta_file):
@@ -78,18 +84,20 @@ def _write_unique_centroids_from_tsv(tsv_file, fasta_file):
             if pair == last_pair:
                 continue
             last_pair = pair
-            out_f.write(f"{centroid_name}\n{sequence}\n")
+            out_f.write(f">{centroid_name}\n{sequence}\n")
 
 
 def _load_filtered_results_from_tsv(tsv_file, matched_centroid_ids):
     """Load only rows whose centroid is in matched_centroid_ids."""
+    print(f"matched centroids: {matched_centroid_ids}")
     filtered_query_results = []
     with open(tsv_file, "r") as in_f:
         for line in in_f:
             if not line or line.startswith("#"):
                 continue
             query_name, centroid_name, sequence, distance_str = line.rstrip("\n").split("\t", 3)
-            centroid_id = centroid_name.strip()[1:].split()[0]
+            centroid_id = centroid_name.strip().split()[0]
+            print(f"centroid id is {centroid_id}")
             if centroid_id in matched_centroid_ids:
                 filtered_query_results.append((query_name, centroid_name, sequence, float(distance_str)))
     return filtered_query_results
@@ -113,12 +121,32 @@ def query_bin(bin_file, original_fasta, database_folder, subdatabase_size, cutof
     file_starting_pos = int(bin_file.strip(".bin").split("_")[2])*subdatabase_size
     index_path = os.path.join(database_folder, bin_file)
     index = faiss.read_index(index_path)
-    nb_of_searches = 1
-    distances = []
+    # Same per-query range-search emulation as in query_usearch_bin: only the queries whose
+    # farthest returned neighbour is still within the cutoff are searched again with a larger k.
     query_embeddings = WORKER_QUERY_EMBEDDINGS
-    while len(distances) == 0 or (distances[0][-1] < cutoff and nb_of_searches <= 10):
+    nb_queries = query_embeddings.shape[0]
+    max_nb_of_searches = 10
+    final_distances = [np.empty(0, dtype=np.float32) for _ in range(nb_queries)]
+    final_indices = [np.empty(0, dtype=np.int64) for _ in range(nb_queries)]
+    pending = np.arange(nb_queries)
+
+    nb_of_searches = 1
+    while len(pending) > 0 and nb_of_searches <= max_nb_of_searches:
         k = 20 * 2 ** (nb_of_searches)
-        distances, indices = index.search(query_embeddings, k=k)
+        distances, indices = index.search(np.ascontiguousarray(query_embeddings[pending]), k=k)
+        still_pending = []
+        for pos, query_idx in enumerate(pending):
+            valid = indices[pos] >= 0  # FAISS pads with -1 when the index has fewer than k vectors
+            dist_row = distances[pos][valid]
+            idx_row = indices[pos][valid]
+            index_exhausted = k >= index.ntotal
+            beyond_cutoff = len(dist_row) > 0 and dist_row[-1] >= cutoff
+            if index_exhausted or beyond_cutoff or nb_of_searches >= max_nb_of_searches:
+                final_distances[query_idx] = dist_row
+                final_indices[query_idx] = idx_row
+            else:
+                still_pending.append(query_idx)
+        pending = np.array(still_pending, dtype=np.int64)
         nb_of_searches += 1
 
     hits_file = tempfile.NamedTemporaryFile(
@@ -129,7 +157,7 @@ def query_bin(bin_file, original_fasta, database_folder, subdatabase_size, cutof
         suffix=".hits.tsv",
     )
     distinct_matches = set()
-    for query_idx, (dist_row, idx_row) in enumerate(zip(distances, indices)):
+    for query_idx, (dist_row, idx_row) in enumerate(zip(final_distances, final_indices)):
         for dist, idx in zip(dist_row, idx_row):
             if dist < cutoff:
                 match_idx = int(file_starting_pos + idx)
@@ -144,7 +172,7 @@ def query_bin(bin_file, original_fasta, database_folder, subdatabase_size, cutof
     print(f"Time taken for querying bin {bin_file}: {elapsed_time:.2f} seconds")
     return hits_file.name
 
-def search_faiss_database(original_fasta, database_folder, query_embeddings, query_names, cutoff=0.2, subdatabase_size=10000000, max_workers=4):
+def search_faiss_database(original_fasta, database_folder, query_embeddings, query_names, tmp_folder, cutoff=0.2, subdatabase_size=10000000, max_workers=4):
     """
     Searches a FAISS database with pre-computed embeddings and retrieves the nearest neighbors in parallel.
 
@@ -165,7 +193,7 @@ def search_faiss_database(original_fasta, database_folder, query_embeddings, que
     faiss_database_folder = database_folder+"/faiss"
     bin_files = [file for file in os.listdir(faiss_database_folder) if file.endswith(".bin")]
 
-    tmp_results_dir = tempfile.mkdtemp(prefix="faiss_hits_", dir=database_folder)
+    tmp_results_dir = tempfile.mkdtemp(prefix="faiss_hits_", dir=tmp_folder)
     bin_result_files = []
     with ProcessPoolExecutor(max_workers=max_workers, initializer=_init_search_worker, initargs=(query_embeddings,)) as executor:
         futures = [
@@ -196,31 +224,41 @@ def query_usearch_bin(bin_file, original_fasta, database_folder, subdatabase_siz
     index = Index(ndim=512, metric='cos')
     index.load(index_path)
     
-    # Search with increasing k until we get results beyond the cutoff
-    nb_of_searches = 1
-    all_matches = None
+    # Emulate a range search (all neighbours with distance < cutoff) with k-NN searches:
+    # each query is searched with increasing k until its farthest returned neighbour is
+    # beyond the cutoff, or until the index is exhausted, or until the maximum k is reached.
+    # The stopping criterion is evaluated per query, so that a query with many close
+    # neighbours is never truncated because another query of the batch is already complete.
+    # Only the queries that are not complete yet are searched again.
     query_embeddings = WORKER_QUERY_EMBEDDINGS
-    while nb_of_searches <= 10:
+    nb_queries = query_embeddings.shape[0]
+    index_size = len(index)
+    max_nb_of_searches = 10
+    final_keys = [np.empty(0, dtype=np.uint64) for _ in range(nb_queries)]
+    final_distances = [np.empty(0, dtype=np.float32) for _ in range(nb_queries)]
+    pending = np.arange(nb_queries)
+
+    nb_of_searches = 1
+    while len(pending) > 0 and nb_of_searches <= max_nb_of_searches:
         k = 2000 * 2 ** nb_of_searches
-        matches : BatchMatches = index.search(query_embeddings, k, exact=False)
-        if query_embeddings.shape[0] == 1:
+        matches = index.search(query_embeddings[pending], k, exact=False)
+        if not isinstance(matches, BatchMatches):  # a single query returns a Matches object
             matches = [matches]
 
-        # Check if we got far enough results
-        max_distance = 0
-        for i in range(len(matches)):
-            if len(matches[i]) > 0:
-                last_valid_idx = len(matches[i]) - 1
-                max_distance = max(max_distance, matches[i][last_valid_idx].distance)
-        
-        if max_distance >= cutoff or nb_of_searches >= 10:
-            all_matches = matches
-            break
-        
+        still_pending = []
+        for pos, query_idx in enumerate(pending):
+            keys = np.asarray(matches[pos].keys)
+            distances = np.asarray(matches[pos].distances)
+            index_exhausted = len(keys) < k or k >= index_size
+            beyond_cutoff = len(distances) > 0 and distances[-1] >= cutoff
+            if index_exhausted or beyond_cutoff or nb_of_searches >= max_nb_of_searches:
+                final_keys[query_idx] = keys
+                final_distances[query_idx] = distances
+            else:
+                still_pending.append(query_idx)
+
+        pending = np.array(still_pending, dtype=np.int64)
         nb_of_searches += 1
-    
-    if all_matches is None:
-        return {}
 
     hits_file = tempfile.NamedTemporaryFile(
         mode="w",
@@ -230,12 +268,10 @@ def query_usearch_bin(bin_file, original_fasta, database_folder, subdatabase_siz
         suffix=".hits.tsv",
     )
     distinct_matches = set()
-    for query_idx in range(len(all_matches)):
-        for j in range(len(all_matches[query_idx])):
-            dist = all_matches[query_idx][j].distance
+    for query_idx in range(nb_queries):
+        for key, dist in zip(final_keys[query_idx], final_distances[query_idx]):
             if dist < cutoff:
-                key = all_matches[query_idx][j].key
-                match_idx = int(file_starting_pos + key)
+                match_idx = int(file_starting_pos + int(key))
                 distinct_matches.add(match_idx)
                 hits_file.write(f"{match_idx}\t{query_idx}\t{dist}\n")
 
@@ -247,7 +283,7 @@ def query_usearch_bin(bin_file, original_fasta, database_folder, subdatabase_siz
     print(f"Time taken for querying bin {bin_file}: {elapsed_time:.2f} seconds")
     return hits_file.name
 
-def search_usearch_database(original_fasta, database_folder, query_embeddings, query_names, cutoff=0.2, subdatabase_size=10000000, max_workers=4):
+def search_usearch_database(original_fasta, database_folder, query_embeddings, query_names, tmp_folder, cutoff=0.2, subdatabase_size=10000000, max_workers=4):
     """
     Searches a usearch database with pre-computed embeddings and retrieves the nearest neighbors in parallel.
 
@@ -256,6 +292,7 @@ def search_usearch_database(original_fasta, database_folder, query_embeddings, q
         database_folder (str): Path to the folder containing usearch database files (.bin).
         query_embeddings (np.ndarray): Pre-computed embeddings for query sequences.
         query_names (list of str): List of query names.
+        tmp_folder (str): Path to the temporary folder for storing intermediate results.
         cutoff (float): Distance cutoff for results.
         subdatabase_size (int): Number of vectors in each usearch subdatabase.
         max_workers (int): Number of parallel workers.
@@ -273,7 +310,7 @@ def search_usearch_database(original_fasta, database_folder, query_embeddings, q
     # bin_files = bin_files[bin_file_random:bin_file_random+100]
     # print("DEBUUUUUGUGkkk")
 
-    tmp_results_dir = tempfile.mkdtemp(prefix="usearch_hits_", dir=database_folder)
+    tmp_results_dir = tempfile.mkdtemp(prefix="usearch_hits_", dir=tmp_folder)
     bin_result_files = []
     with ProcessPoolExecutor(max_workers=max_workers, initializer=_init_search_worker, initargs=(query_embeddings,)) as executor:
         futures = [
@@ -520,205 +557,284 @@ def load_names_from_hits_file(hits_file, query_names, original_fasta, database_f
             if match_idx not in index_to_data:
                 continue
             name_line, sequence_line = index_to_data[match_idx]
-            out_f.write(f"{query_names[query_idx]}\t{name_line}\t{sequence_line}\t{distance_str}\n")
+            out_f.write(f"{query_names[query_idx]}\t{name_line.lstrip('>')}\t{sequence_line}\t{distance_str}\n")
 
     return output_tsv
 
+def _format_protein_fasta_header(name):
+    if '>' in name:
+        name = name.lstrip('>')
+    if len(name.split()[0].split("_")) < 4:  # that's because the human and nonhuman db are not exactly formatted the same way
+        header_parts = ''.join(name.split()[1:])
+        accession = name.split()[0][1:]
+        return f">{header_parts}#{accession}"
 
-def _process_centroid_result(args_tuple):
+    header_parts = "_".join(name.split("_")[3:])
+    header_clean = "".join(header_parts.split())
+    accession = "_".join(name.split("_")[:3])
+    return f">{header_clean}#{accession}"
+
+
+
+def _worker_process_obtain_all_proteins(worker_id, index_path, protein_path, output_path, 
+                    start_byte, end_byte, file_size, 
+                    sorted_centroids_bytes, protein_file_handle_shared):
     """
-    Helper function for obtain_all_proteins. Must be at module level for ProcessPoolExecutor.
-    Extracts proteins for a single centroid.
+    Worker process to handle a specific byte range of the index file.
     """
-    centroid_name, database_all_proteins, path_to_centroid_to_prots = args_tuple
-    centroid_id = centroid_name.strip().lstrip('>').split(' ')[0]
-    proteins = []
-    tmp_filename = None
-    try:
-        fd, tmp_filename = tempfile.mkstemp(prefix=f"tmp_{os.getpid()}_", suffix=".fa")
-        os.close(fd)
+    # Open files locally within the process
+    with open(index_path, "rb") as index_f, \
+         open(protein_path, "rb") as protein_f:
+        
+        # --- 1. BOUNDARY ALIGNMENT ---
+        index_f.seek(start_byte)
+        if start_byte > 0:
+            # Discard the partial line we landed in the middle of
+            index_f.readline()
+        
+        # Read first valid line to determine start ID
+        line = index_f.readline()
+        if not line:
+            return # Empty chunk
+            
+        parts = line.split(b"\t")
+        current_protein_id = parts[0]
+        
+        # --- 2. CENTROID SYNC (Fast Skip) ---
+        # Find the first centroid >= current_protein_id using binary search
+        centroid_idx = bisect.bisect_left(sorted_centroids_bytes, current_protein_id)
+        
+        # If all centroids are smaller than this chunk's start, we are done
+        if centroid_idx >= len(sorted_centroids_bytes):
+            return
 
-        try:
-            with open(tmp_filename, "w") as tmp_out:
-                subprocess.run(
-                    [path_to_centroid_to_prots, database_all_proteins, centroid_id],
-                    stdout=tmp_out,
-                    check=True,
-                )
-        except subprocess.CalledProcessError:
-            # Silently fail - return empty proteins list
-            return proteins
+        next_protein_name = sorted_centroids_bytes[centroid_idx]
+        
+        # --- 3. PROCESSING LOOP ---
+        with open(output_path, "wb") as out_f:
+            while True:
+                current_pos = index_f.tell()
+                if current_pos >= end_byte:
+                    break
+                
+                # Compare IDs
+                while current_protein_id < next_protein_name:
+                    # --- FAST FORWARD INDEX ---
+                    # We are behind the target centroid. Skip forward.
+                    last_safe_position = current_pos
+                    
+                    # Jump 1MB if within bounds
+                    jump_size = 1024 * 1024
+                    if current_pos + jump_size < end_byte:
+                        index_f.seek(jump_size, 1)
+                        # Resync: discard partial line
+                        index_f.readline()
+                    else:
+                        # Near end of chunk, just read next line
+                        pass
+                    
+                    # Read next line
+                    line = index_f.readline()
+                    if not line:
+                        break
+                    current_protein_id = line.split(b"\t")[0]
+                
+                #now go back to last safe position and read line by line
+                index_f.seek(last_safe_position)
+                line = index_f.readline()
+                if not line:
+                    break
+                current_protein_id = line.split(b"\t")[0]
+                while current_protein_id < next_protein_name:
+                    line = index_f.readline()
+                    if not line:
+                        break
+                    current_protein_id = line.split(b"\t")[0]
+                    
+                if current_protein_id == next_protein_name:
+                    # --- MATCH FOUND ---
+                    try:
+                        protein_id, frame_position, frame_length = line.strip().split(b"\t")
+                        frame_position = int(frame_position)
+                        frame_length = int(frame_length)
+                        
+                        # Extract binary data
+                        protein_f.seek(frame_position) 
+                        protein_data = protein_f.read(frame_length)
+                        
+                        if len(protein_data) != frame_length:
+                            raise IOError(f"Failed to read full frame for {protein_id}. Expected {frame_length}, got {len(protein_data)}")
+                            
+                        out_f.write(protein_data)
+                        
+                        # Advance both
+                        centroid_idx += 1
+                        if centroid_idx >= len(sorted_centroids_bytes):
+                            break # All centroids processed
+                        next_protein_name = sorted_centroids_bytes[centroid_idx]
+                        
+                        # Read next index line
+                        line = index_f.readline()
+                        if not line:
+                            break
+                        current_protein_id = line.split(b"\t")[0]
+                        
+                    except Exception as e:
+                        # Raise error as requested (Point 5)
+                        # Note: Printing here because raising in subprocess doesn't always propagate cleanly without Queue
+                        print(f"ERROR in worker {worker_id}: {e}", file=sys.stderr)
+                        raise e
 
-        with open(tmp_filename, "r") as tmp_file:
-            name = None
-            seq = ""
-            for line in tmp_file:
-                line = line.strip()
-                if line.startswith(">"):
-                    if name is not None and seq:
-                        proteins.append((name, seq))
-                    name = line
-                    seq = ""
-                else:
-                    seq = line
-            if name is not None and seq:
-                proteins.append((name, seq))
+                else: # current_protein_id > next_protein_name
+                    # --- MISSED CENTROID ---
+                    # The centroid we are looking for is smaller than current index ID.
+                    # It should have been in a previous chunk. Skip this centroid.
+                    # print(f"Worker {worker_id}: Missed centroid {next_protein_name.decode('utf-8')}. Current index ID: {current_protein_id.decode('utf-8')}", file=sys.stderr)
+                    centroid_idx += 1
+                    if centroid_idx >= len(sorted_centroids_bytes):
+                        break
+                    next_protein_name = sorted_centroids_bytes[centroid_idx]
+                    # Do not read next index line, check current line against new centroid
 
-        return proteins
-    finally:
-        if tmp_filename and os.path.exists(tmp_filename):
-            os.remove(tmp_filename)
+def obtain_all_proteins(centroids, database_all_proteins, path_to_centroid_to_prots, num_threads, output_file, tmp_folder):
+    time_start = time.time()
 
-
-def obtain_all_proteins(centroids, database_all_proteins, path_to_centroid_to_prots, num_threads):
-    """
-    For each result, runs an external command to extract proteins and parses the output.
-    """
-    all_results = []
-    # Use ProcessPoolExecutor instead of ThreadPoolExecutor to avoid GIL contention
-    with ProcessPoolExecutor(max_workers=num_threads) as executor:
-        # Pass all arguments as a tuple since process_result needs to be at module level
-        futures = [executor.submit(_process_centroid_result, (centroid, database_all_proteins, path_to_centroid_to_prots)) for centroid in centroids]
-        for i, future in enumerate(as_completed(futures), 1):
-            proteins = future.result()
-            all_results.extend(proteins)
-        all_results = list(set(all_results))
-        print("At the end, keeping ", len(all_results), " unique hits")
+    protein_file = database_all_proteins + "/proteins.fasta.zst"
+    protein_index_file = database_all_proteins + "/proteins.fasta.zst.index"
     
-    return all_results
+    # 1. Prepare centroids
+    sorted_centroids = sorted([i.split()[0] for i in centroids])
+    sorted_centroids_bytes = [name.encode('utf-8') for name in sorted_centroids]
+    print(f"Sorted {len(sorted_centroids)} centroids. Splitting index file for {num_threads} workers...")
+    if len(sorted_centroids) == 0:
+        open(output_file, "w").close()
+        print(f"No centroids to fetch, wrote empty {output_file}.")
+        return
+
+    # 2. Calculate Byte Ranges
+    file_size = os.path.getsize(protein_index_file)
+    chunk_size = file_size // num_threads
+    
+    processes = []
+    temp_files = []
+
+    # 3. Spawn Workers
+    for i in range(num_threads):
+        start_byte = i * chunk_size
+        end_byte = file_size if i == num_threads - 1 else (i + 1) * chunk_size
+        
+        temp_out = f"{tmp_folder}/all_proteins.fasta.zst.part.{i}"
+        temp_files.append(temp_out)
+        
+        p = Process(target=_worker_process_obtain_all_proteins, args=(
+            i, protein_index_file, protein_file, temp_out,
+            start_byte, end_byte, file_size,
+            sorted_centroids_bytes, None
+        ))
+        processes.append(p)
+        p.start()
+
+    # 4. Wait for Completion
+    for p in processes:
+        p.join()
+        if p.exitcode != 0:
+            raise RuntimeError(f"Worker process {p.pid} failed with exit code {p.exitcode}")
+
+    print("Workers finished. Concatenating output files...")
 
 
-def mmseqs2_results(results, query_fasta, output_format, output_file, num_threads, intermediate_folder=None):
+    # 5. Concatenate Temp Files (Binary Concatenation preserves Zstd frames)
+    with open(output_file, "wb") as out_f:
+        for temp_path in temp_files:
+            if not os.path.exists(temp_path): # worker returned early (no centroid in its chunk)
+                continue
+            with open(temp_path, "rb") as in_f:
+                # shutil.copyfileobj is efficient
+                import shutil
+                shutil.copyfileobj(in_f, out_f)
+            os.remove(temp_path) # Cleanup
+
+    print("Finished fishing out the proteins from the zst file. Now decompressing...")
+
+    # 6. Decompress
+    # Note: Using python zstd module is safer than os.system, but keeping your pattern
+    os.system(f"zstd -d {output_file} -o {output_file}.tmp && mv {output_file}.tmp {output_file}")
+
+    time_elapsed = time.time() - time_start
+    print(f"Finished processing {len(centroids)} centroids in {time_elapsed:.2f} seconds. Output written to {output_file}.")
+
+def mmseqs2_results(original_query_fasta, returned_sequences_fasta, output_format, output_file, output_fasta_file, num_threads, intermediate_folder):
     """
-    Run MMseqs2 search instead of BLAST for the given results.
+    Run MMseqs2 search between two existing FASTA files.
     """
 
     print("Running MMseqs2 now...")
-    sequences = {}
-    with open(query_fasta, "r") as f:
+
+    original_query_mmseqs = os.path.join(intermediate_folder, "original_query_mmseqs")
+    returned_sequences_mmseqs = os.path.join(intermediate_folder, "returned_sequences_mmseqs")
+    result_mmseqs = os.path.join(intermediate_folder, "result_mmseqs")
+    tmp_mmseqs = os.path.join(intermediate_folder, "tmp_mmseqs")
+
+    # Set up log files for mmseqs2 output
+    log_file_1 = os.path.join(intermediate_folder, "mmseqs_createdb_1.log") if intermediate_folder else os.devnull
+    log_file_2 = os.path.join(intermediate_folder, "mmseqs_createdb_2.log") if intermediate_folder else os.devnull
+    log_file_search = os.path.join(intermediate_folder, "mmseqs_search.log") if intermediate_folder else os.devnull
+    log_file_convertalis = os.path.join(intermediate_folder, "mmseqs_convertalis.log") if intermediate_folder else os.devnull
+
+    with open(log_file_1, "w") as lf1, open(log_file_2, "w") as lf2, open(log_file_search, "w") as lfs, open(log_file_convertalis, "w") as lfc:
+        subprocess.run(["mmseqs", "createdb", original_query_fasta, original_query_mmseqs], check=True, stdout=lf1, stderr=subprocess.STDOUT)
+        subprocess.run(["mmseqs", "createdb", returned_sequences_fasta, returned_sequences_mmseqs], check=True, stdout=lf2, stderr=subprocess.STDOUT)
+
+    with open(log_file_search, "w") as lfs:
+        # print(f"Running command: mmseqs search {returned_sequences_mmseqs} {original_query_mmseqs} {result_mmseqs} {tmp_mmseqs} --threads {num_threads}")
+        #remove the result database if it already exists to avoid errors
+        os.system(f"rm -rf {result_mmseqs}*")
+        subprocess.run([
+            "mmseqs", "search", returned_sequences_mmseqs, original_query_mmseqs, result_mmseqs, tmp_mmseqs,
+            "--threads", str(num_threads)
+        ], check=True, stdout=lfs, stderr=subprocess.STDOUT)
+
+
+    print(f"Output format for MMseqs2 convertalis: {output_format}")
+    if output_format == "0":
+        with open(output_file, "w") as out_f:
+            out_f.write("#target\tquery\tidentity\talignment_length\tnb_mismatches\tnb_gap_openings\ttarget_start\ttarget_end\tquery_start\tquery_end\tevalue\tbitscore\n")
+
+    with open(log_file_convertalis, "w") as lfc:
+        # print(f"Running command: mmseqs convertalis {original_query_mmseqs} {returned_sequences_mmseqs} {result_mmseqs} {output_file} --format-mode {output_format}")
+        subprocess.run([
+            "mmseqs", "convertalis", returned_sequences_mmseqs, original_query_mmseqs, result_mmseqs, output_file,
+            "--format-mode", output_format
+        ], check=True, stdout=lfc, stderr=subprocess.STDOUT)
+
+    #now create a FASTA file with the aligned sequences: load the name of all aligned sequences in the mmseqs2 output and extract them from the target FASTA file
+    aligned_ids = set()
+    with open(output_file, "r") as resf:
+        for line in resf:
+            if line.startswith("#"):
+                continue
+            fields = line.strip().split("\t")
+            if len(fields) > 0:
+                aligned_ids.add(fields[0])  # First column is the target ID
+
+    print(f"Found {len(aligned_ids)} aligned sequences in MMseqs2 results: {list(aligned_ids)[0:5]}... Now looking for them in {returned_sequences_fasta} to create {output_fasta_file}")
+
+    with open(returned_sequences_fasta, "r") as target_f, open(output_fasta_file, "w") as out_f:
         name = None
+        header = None
         seq = []
-        for line in f:
+        for line in target_f:
             line = line.strip()
             if line.startswith(">"):
-                if name is not None:
-                    sequences[name] = "".join(seq)
-                name = line
+                if name is not None and name in aligned_ids:
+                    out_f.write(f"{header}\n{''.join(seq)}\n")
                 seq = []
+                name = line.strip().split()[0][1:]  # Remove '>' and take the first part of the header
+                header = line.strip()
             else:
                 seq.append(line)
-        if name is not None:
-            sequences[name] = "".join(seq)
-
-    # Create a temporary directory to store files
-    with tempfile.TemporaryDirectory() as tmpdir:
-        # Write all query sequences to a FASTA file (database)
-        db_fasta = os.path.join(tmpdir, "db.fasta")
-        with open(db_fasta, "w") as dbf:
-            for name, seq in sequences.items():
-                dbf.write(f"{name}\n{seq}\n")
-
-        # Write all results sequences to a FASTA file
-        query_fasta = os.path.join(tmpdir, "target.fasta")
-        with open(query_fasta, "w") as qf:
-            for name, seq in results:
-                #there are two different formats
-                if len("".join("_".join(name.split("_")[:3]).split())) < len(name.split(" ")[0]) :
-                    processed_name = "".join("_".join(name.split("_")[3:]).split())
-                else :
-                    processed_name = "".join(name.split(" ")[1:])
-                qf.write(f">{processed_name}\n{seq}\n")
-
-        # Create MMseqs2 database
-        db_mmseqs = os.path.join(tmpdir, "db_mmseqs")
-        query_mmseqs = os.path.join(tmpdir, "query_mmseqs")
-        result_mmseqs = os.path.join(tmpdir, "result_mmseqs")
-        tmp_mmseqs = os.path.join(tmpdir, "tmp_mmseqs")
-
-        # Set up log files for mmseqs2 output
-        log_file_1 = os.path.join(intermediate_folder, "mmseqs_createdb_1.log") if intermediate_folder else os.devnull
-        log_file_2 = os.path.join(intermediate_folder, "mmseqs_createdb_2.log") if intermediate_folder else os.devnull
-        log_file_search = os.path.join(intermediate_folder, "mmseqs_search.log") if intermediate_folder else os.devnull
-        log_file_convertalis = os.path.join(intermediate_folder, "mmseqs_convertalis.log") if intermediate_folder else os.devnull
-        
-        with open(log_file_1, "w") as lf1, open(log_file_2, "w") as lf2, open(log_file_search, "w") as lfs, open(log_file_convertalis, "w") as lfc:
-            subprocess.run(["mmseqs", "createdb", db_fasta, db_mmseqs], check=True, stdout=lf1, stderr=subprocess.STDOUT)
-            subprocess.run(["mmseqs", "createdb", query_fasta, query_mmseqs], check=True, stdout=lf2, stderr=subprocess.STDOUT)
-
-        print("mmseq created databases ")
-
-        # Run MMseqs2 search
-        with open(log_file_search, "w") as lfs:
-            subprocess.run([
-                "mmseqs", "search", query_mmseqs, db_mmseqs, result_mmseqs, tmp_mmseqs,
-                "--threads", str(num_threads)
-            ], check=True, stdout=lfs, stderr=subprocess.STDOUT)
-
-        # Convert results to tabular format
-        result_tsv = os.path.join(tmpdir, "result.tsv")
-        with open(log_file_convertalis, "w") as lfc:
-            subprocess.run([
-                "mmseqs", "convertalis", query_mmseqs, db_mmseqs, result_mmseqs, result_tsv,
-                "--format-mode", output_format
-            ], check=True, stdout=lfc, stderr=subprocess.STDOUT)
-
-        # Output results
-        with open(result_tsv, "r") as resf:
-            if output_file:
-                with open(output_file, "w") as out_f:
-                    if output_format == '0':  # this is the default, output the header
-                        out_f.write("#target\tquery\tidentity\talignment_length\tnb_mismatches\tnb_gap_openings\ttarget_start\ttarget_end\tquery_start\tquery_end\tevalue\tbitscore\n")
-                    out_f.write(resf.read())
-            else:
-                print(resf.read())
-
-        # Parse MMseqs2 tabular results to collect matched query IDs and write a FASTA
-        matched_queries = set()
-        with open(result_tsv, "r") as resf:
-            for line in resf:
-                line = line.strip()
-                if not line or line.startswith("#"):
-                    continue
-                cols = line.split("\t")
-                if len(cols) >= 1:
-                    matched_queries.add(cols[0].lstrip(">"))
-
-        # Read the query (target) FASTA we created and keep only matched entries
-        matched_records = []
-        with open(query_fasta, "r") as qf:
-            header = None
-            seq_lines = []
-            for line in qf:
-                line = line.rstrip("\n")
-                if line.startswith(">"):
-                    if header is not None:
-                        h_full = header.lstrip(">")
-                        h_first = h_full.split()[0]
-                        if h_full in matched_queries or h_first in matched_queries:
-                            matched_records.append((header, "".join(seq_lines)))
-                    header = line
-                    seq_lines = []
-                else:
-                    seq_lines.append(line.strip())
-            if header is not None:
-                h_full = header.lstrip(">")
-                h_first = h_full.split()[0]
-                if h_full in matched_queries or h_first in matched_queries:
-                    matched_records.append((header, "".join(seq_lines)))
-
-        # Write matched proteins to a FASTA file in the output folder root
-        if output_file:
-            # Extract the output folder from the output_file path
-            output_folder = os.path.dirname(output_file)
-            matched_fasta = os.path.join(output_folder, "matches.fasta")
-        else:
-            matched_fasta = os.path.join(tmpdir, "matched_proteins.fasta")
-
-        with open(matched_fasta, "w") as mf:
-            for header, seq in matched_records:
-                mf.write(f"{header}\n{seq}\n")
-
-        print(f"Wrote {len(matched_records)} matched proteins to {matched_fasta}")
+        if name is not None and name in aligned_ids:
+            out_f.write(f"{header}\n{''.join(seq)}\n")
 
 
 def align_centroids_with_mmseqs2(unique_fasta, query_fasta, num_threads, intermediate_folder=None):
@@ -793,7 +909,7 @@ def align_centroids_with_mmseqs2(unique_fasta, query_fasta, num_threads, interme
                 fields = line.strip().split("\t")
                 if len(fields) > 0:
                     centroid_id = fields[0]  # First column is the centroid ID
-                    matched_centroids.add(centroid_id)
+                    matched_centroids.add(centroid_id.lstrip(">").split()[0])  # Store only the first part of the header
 
         print(f"Found {len(matched_centroids)} centroids with at least one alignment to query")
         return matched_centroids
@@ -853,36 +969,82 @@ def calculate_index_threads(database_folder, db_type, max_threads, max_memory_gb
     
     return index_threads
 
+def check_input_fasta(input_fasta, many_queries=False):
+    """
+    Check if the input FASTA file exists, is readable, and is proteins (not nucleotides). Raises an error if any check fails.
+    
+    Args:
+        input_fasta (str): Path to the input FASTA file.
+        many_queries (bool): If True, allow multiple queries in the FASTA file.
+    """
+
+    number_of_sequences = 0
+    with open(input_fasta, "r") as f:
+        first_line = f.readline().strip()
+        if not first_line.startswith(">"):
+            raise ValueError(f"Input FASTA file {input_fasta} does not appear to be a valid FASTA file (missing header line).")
+        
+        # Read the first sequence line
+        second_line = f.readline().strip()
+        if not second_line:
+            raise ValueError(f"Input FASTA file {input_fasta} does not contain any sequences.")
+        
+        # Check for nucleotide characters (A, C, G, T, N)
+        nucleotide_chars = set("ACGTNacgtn")
+        sequence_chars = set(second_line)
+        if sequence_chars.issubset(nucleotide_chars):
+            raise ValueError(f"Input FASTA file {input_fasta} appears to contain nucleotide sequences. Please provide protein sequences.")
+
+        # Count the number of sequences
+        number_of_sequences = 1
+        while True:
+            line = f.readline().strip()
+            if not line:
+                break
+            if line.startswith(">"):
+                number_of_sequences += 1
+
+        if not many_queries and number_of_sequences > 1:
+            raise ValueError(f"Input FASTA file {input_fasta} contains multiple sequences. Please provide a single query sequence.")
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Search a database (FAISS or Usearch) using pre-computed embeddings. Can optionally embed query sequences on-the-fly.")
     parser.add_argument("--query_sequences", required=True, help="Fasta file of queries")
     parser.add_argument("--database", required=True, help="Path to the folder containing database files.")
-    parser.add_argument("--output", "-o", required=True, help="Path to the output folder (created by embed_query.py if embedding step was run separately).")
-    parser.add_argument("--db-type", type=str, choices=['faiss', 'usearch'], default='faiss', help="Database type to use: faiss or usearch (default: faiss)")
+    parser.add_argument("--output", "-o", required=True, help="Path to the output folder (created by embed_query.py if embedding step was run separately)")
+    parser.add_argument("--db-type", type=str, choices=['usearch','faiss'], default='usearch', help="Database type to use: faiss or usearch (default: usearch)")
     parser.add_argument("--outfmt", type=str, default='0', help="Format of the mmseqs2 output [0], default is 0 which is a tabular format with header. See mmseqs2 documentation for details.")
     parser.add_argument("-m", "--memory", type=float, required=True, help="Maximum memory available in GB (mandatory)")
     parser.add_argument("-t", "--num_threads", type=int, required=True, help="Maximum number of threads available (mandatory)")
     parser.add_argument("--force_cpu", action="store_true", help="Force the use of CPU even if GPUs are available (for embedding step).")
-    parser.add_argument("--deep-search", action="store_true", help="If enabled, extract proteins from all search results instead of only aligned centroids, then align everything with MMseqs2")
-    parser.add_argument("-r","--do_not_reduce_query", action="store_true", help="Do not cluster similar proteins to reduce time (identity > 0.9)")
+    # parser.add_argument("-r","--do_not_reduce_query", action="store_true", help="Do not cluster similar proteins to reduce time (identity > 0.9)")
     #parser.add_argument("--subdatabases_size", type=int, default=10000000, help="Number of vectors in each faiss database")
     #parser.add_argument("--cutoff", type=float, default=0.2, help="Distance cutoff for results")
+    parser.add_argument("--many_queries", action="store_true", help="Use this flag to override the 1-protein-per-query limitation")
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
 
     args = parser.parse_args()
+
+    # Validate that query_sequences is provided for MMseqs2 alignment
+    if not args.query_sequences:
+        print("Error: --query_sequences is required for MMseqs2 alignment step.")
+        print("Please provide the path to your query FASTA file.")
+        exit(1)
 
 
     print(datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
     print("search_database.py version ", __version__)
     print("command line used:\n", " ".join(sys.argv))
+
+    check_input_fasta(args.query_sequences, args.many_queries)
     
     # Set up folder structure
     output_folder = args.output.rstrip("/")
     intermediate_folder = os.path.join(output_folder, "intermediate_files")
     embeddings_file = os.path.join(intermediate_folder, "query_embeddings.npy")
 
-    reduce_query = not args.do_not_reduce_query
+    # reduce_query = not args.do_not_reduce_query
+    reduce_query = False
     
     # Check if embeddings need to be created
     embeddings_exist = os.path.exists(embeddings_file)
@@ -938,11 +1100,6 @@ if __name__ == "__main__":
     else:
         print(f"Found existing embeddings in {output_folder}")
     
-    # Validate that query_sequences is provided for MMseqs2 alignment
-    if not args.query_sequences:
-        print("Error: --query_sequences is required for MMseqs2 alignment step.")
-        print("Please provide the path to your query FASTA file.")
-        exit(1)
     
     # Validate output folder and intermediate files exist
     if not os.path.exists(output_folder):
@@ -960,7 +1117,7 @@ if __name__ == "__main__":
     print(f"Configuration: index_threads={args.index_threads}, align_threads={args.align_threads}")
     
     cutoff = 0.2 #cosine distance cutoff
-    subdatabase_size = 100_000
+    subdatabase_size = 100_000 #this is linked to the size of the databases, do not change this unless you know what you are doing
     group_distance = 0 #when using 0.1, the papilloma query hit 10B proteins, which is too much
     path_to_centroid_to_prots = os.path.join(os.path.dirname(__file__), "centroid_to_prots")
 
@@ -1006,6 +1163,7 @@ if __name__ == "__main__":
             database_folder=database,
             query_embeddings=query_embeddings,
             query_names=query_names,
+            tmp_folder=intermediate_folder,
             cutoff=cutoff,
             subdatabase_size=subdatabase_size,
             max_workers=args.index_threads
@@ -1023,6 +1181,7 @@ if __name__ == "__main__":
             query_names=query_names,
             cutoff=cutoff,
             subdatabase_size=subdatabase_size,
+            tmp_folder=intermediate_folder,
             max_workers=args.index_threads
         )
         db_name = "FAISS"
@@ -1061,8 +1220,6 @@ if __name__ == "__main__":
     intermediate_fasta = os.path.join(intermediate_folder, "query_results_intermediate.fasta")
     _write_results_fasta_from_tsv(sorted_named_results_tsv, intermediate_fasta)
     # print(f"Intermediate FASTA file written: {intermediate_fasta}")
-    # print("EXITITNG NOW TO CHECK INTERMEDIATE FILES, COMMENT THIS EXIT TO RUN THE WHOLE PIPELINE")
-    # sys.exit(0)
 
     # Write a deduplicated intermediate FASTA file in intermediate_files (unique centroid name/seq pairs)
     unique_fasta = os.path.join(intermediate_folder, "unique_centroids.fasta")
@@ -1075,76 +1232,59 @@ if __name__ == "__main__":
     t_align_start = time.time()
     matched_centroids = align_centroids_with_mmseqs2(unique_fasta, args.query_sequences, args.align_threads, intermediate_folder)
     t_align_end = time.time()
-
-    # Filter query_results to keep only centroids that aligned with the query
-    # Extract centroid IDs from the matched set (handling '>' prefix and header parsing)
-    matched_centroid_ids = set()
-    for centroid_id in matched_centroids:
-        # Remove '>' if present and get the first word
-        clean_id = centroid_id.lstrip(">").split()[0]
-        matched_centroid_ids.add(clean_id)
     
-    if args.deep_search:
-        # Deep search: use all query results without alignment filtering
-        print("Using deep-search mode: extracting proteins from ALL search results (no alignment filtering)")
-        filtered_query_results = _load_all_results_from_tsv(sorted_named_results_tsv)
-    else:
-        # Normal mode: filter to only aligned centroids
-        filtered_query_results = _load_filtered_results_from_tsv(sorted_named_results_tsv, matched_centroid_ids)
 
-    print(f"Filtered results: {len(filtered_query_results)} results from {total_named_results} (kept centroids alignable with query)" if not args.deep_search else f"Deep-search mode: processing all {len(filtered_query_results)} search results")
-
-    # Output all query results as diversified_hits.tsv (main output file) - includes all centroids for user research
-    diversified_hits_file = os.path.join(output_folder, "diversified_hits.tsv")
+    # Output all query results as PLM_similar_proteins.tsv (arguably main output file) - includes all centroids for user research
+    diversified_hits_file = os.path.join(output_folder, "PLM_similar_proteins.tsv")
     with open(diversified_hits_file, "w") as out_f:
         out_f.write("#query_name\tresult_name\tresult_sequences\tcosine_distance\n")
         with open(sorted_named_results_tsv, "r") as in_f:
             shutil.copyfileobj(in_f, out_f)
     print(f"Diversified hits TSV file written: {diversified_hits_file}")
 
-    for temp_path in [raw_hits_file, sorted_hits_file, named_results_tsv, sorted_named_results_tsv, unique_sorted_tsv]:
-        try:
-            os.remove(temp_path)
-        except FileNotFoundError:
-            pass
+    # for temp_path in [raw_hits_file, sorted_hits_file, named_results_tsv, sorted_named_results_tsv, unique_sorted_tsv]:
+    #     try:
+    #         os.remove(temp_path)
+    #     except FileNotFoundError:
+    #         pass
 
     t3 = time.time()
 
+    plm_query_results = _load_all_results_from_tsv(sorted_named_results_tsv)
+
+    print(f"Total number of centroids hitting the query: {len(plm_query_results)}")
+
     # Optionally continue with protein extraction and full alignment
-    if len(filtered_query_results) > 0:
-        centroid_hits = list(set([x[1] for x in filtered_query_results]))
-        all_results = obtain_all_proteins(centroid_hits, database+"/all_prots", path_to_centroid_to_prots, args.index_threads)
+    if len(plm_query_results) > 0:
+        centroid_hits = list(set([x[1] for x in plm_query_results]))
+        fasta_output = os.path.join(output_folder, "all_proteins.fasta")
+        obtain_all_proteins(centroid_hits, database+"/all_prots", path_to_centroid_to_prots, args.index_threads, fasta_output, tmp_folder=intermediate_folder)
+        #gzip the fasta file to save space
+        time_now = time.time()
+        with open(fasta_output, 'rb') as f_in:
+            with gzip.open(fasta_output + '.gz', 'wb') as f_out:
+                shutil.copyfileobj(f_in, f_out)
+        os.remove(fasta_output)
+        print(f"All proteins FASTA file written: {fasta_output}.gz, compressed in {time.time() - time_now:.2f} seconds")
         t4_start = time.time()
 
-        # Write all results to intermediate_files
-        fasta_output = os.path.join(intermediate_folder, "all_results.fasta")
-        with open(fasta_output, "w") as fasta_file:
-            for name, seq in all_results:
-                if '>' in seq:
-                    print("WARNING{db_name} found in sequence: ", seq)
-                if len(name.split()[0].split("_")) < 4:  # that's because the human and nonhuman db are not exactly formatted the same way
-                    header_parts = ''.join(name.split()[1:])
-                    accession = name.split()[0][1:]
-                    fasta_file.write(f">{header_parts}#{accession}\n{seq}\n")
-                else:
-                    # Extract header and accession from the name
-                    header_parts = "_".join(name.split("_")[3:])
-                    header_clean = "".join(header_parts.split())
-                    accession = "_".join(name.lstrip('>').split("_")[:3])
-                    fasta_file.write(f">{header_clean}#{accession}\n{seq}\n")
+        filtered_fasta_output = os.path.join(intermediate_folder, "all_proteins_filtered.fasta")
+        filtered_query_results = _load_filtered_results_from_tsv(sorted_named_results_tsv, matched_centroids)
+        centroids_fitered = list(set([x[1] for x in filtered_query_results]))
+        if len(centroids_fitered) == 0:
+            print("No centroid passed the MMseqs2 alignment filter, skipping protein extraction and MMseqs2 alignment")
+            print(f"Time for querying {db_name} database: {t2 - t1:.2f} seconds")
+            print(f"Time for centroid alignment: {t_align_end - t_align_start:.2f} seconds")
+            print(f"Total time: {time.time() - t1:.2f} seconds")
+            sys.exit(0)
+        obtain_all_proteins(centroids_fitered, database+"/all_prots", path_to_centroid_to_prots, args.index_threads, filtered_fasta_output, tmp_folder=intermediate_folder)
+        fasta_output = filtered_fasta_output
 
         # Run MMseqs2 and write main output files to output folder root
-        mmseqs2_output = os.path.join(output_folder, "matches.mmseqs2")
-        mmseqs2_results(all_results, args.query_sequences, args.outfmt, mmseqs2_output, args.align_threads, intermediate_folder)
+        mmseqs2_output = os.path.join(output_folder, "aligned_proteins.mmseqs2")
+        fasta_mmseqs_output = os.path.join(output_folder, "aligned_proteins.fasta")
+        mmseqs2_results(args.query_sequences, filtered_fasta_output, args.outfmt, mmseqs2_output, fasta_mmseqs_output, args.align_threads, intermediate_folder)
         t4 = time.time()
-
-        # Create top hit file in intermediate_files
-        top_hit_file = os.path.join(intermediate_folder, "matches.top_hit")
-        command = f"awk '!seen[$1]++' {mmseqs2_output} > {top_hit_file}"  # to keep only the first hit
-        subprocess.run(command, shell=True, check=True)
-    else:
-        t4 = t3
-        print("No filtered results, skipping protein extraction and MMseqs2 alignment")
 
     print(f"Time for querying {db_name} database: {t2 - t1:.2f} seconds")
     print(f"Time for centroid alignment: {t_align_end - t_align_start:.2f} seconds")
